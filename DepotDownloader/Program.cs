@@ -96,6 +96,7 @@ namespace DepotDownloader
             }
 
             ContentDownloader.Config.DownloadManifestOnly = HasParameter(args, "-manifest-only");
+            ContentDownloader.Config.PrintProgress = HasParameter(args, "-progress");
 
             var cellId = GetParameter(args, "-cellid", -1);
             if (cellId == -1)
@@ -566,6 +567,8 @@ namespace DepotDownloader
             Console.WriteLine("  -loginid <#>             - a unique 32-bit integer Steam LogonID in decimal, required if running multiple instances of DepotDownloader concurrently.");
             Console.WriteLine("  -use-lancache            - forces downloads over the local network via a Lancache instance.");
             Console.WriteLine();
+            Console.WriteLine("  -progress                - print machine-readable download progress a few times a second, as");
+            Console.WriteLine("                             [progress] <depot> <depot bytes done>/<depot bytes total> <all bytes done>/<all bytes total>");
             Console.WriteLine("  -debug                   - enable verbose debug logging.");
             Console.WriteLine("  -V or --version          - print version and runtime.");
         }

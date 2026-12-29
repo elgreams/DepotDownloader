@@ -6,6 +6,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -925,6 +926,68 @@ namespace DepotDownloader
             public ulong depotBytesUncompressed;
         }
 
+        // Prints "[progress]" lines for programs driving DepotDownloader (-progress).
+        // Counts uncompressed bytes, including those already on disk, so both
+        // pairs run from 0 to their total.
+        private class ProgressReporter(ulong jobTotal)
+        {
+            private static readonly TimeSpan MinInterval = TimeSpan.FromMilliseconds(250);
+
+            private readonly Lock sync = new();
+            private readonly Stopwatch sinceLastPrint = new();
+            private uint depotId;
+            private ulong depotDone;
+            private ulong depotTotal;
+            private ulong jobDone;
+
+            public void StartDepot(uint id, ulong total)
+            {
+                lock (sync)
+                {
+                    depotId = id;
+                    depotDone = 0;
+                    depotTotal = total;
+                    Print();
+                }
+            }
+
+            public void Add(ulong bytes)
+            {
+                lock (sync)
+                {
+                    depotDone += bytes;
+                    jobDone += bytes;
+
+                    if (sinceLastPrint.Elapsed >= MinInterval)
+                    {
+                        Print();
+                    }
+                }
+            }
+
+            // Skipped by the throttle more often than not, so print the last state.
+            public void FinishDepot()
+            {
+                lock (sync)
+                {
+                    Print();
+                }
+            }
+
+            private void Print()
+            {
+                Console.WriteLine($"[progress] {depotId} {depotDone}/{depotTotal} {jobDone}/{jobTotal}");
+                sinceLastPrint.Restart();
+            }
+        }
+
+        private static ulong GetDownloadSize(DepotFilesData depot)
+        {
+            return depot.filteredFiles
+                .Where(f => !f.Flags.HasFlag(EDepotFileFlag.Directory))
+                .Aggregate(0UL, (sum, f) => sum + f.TotalSize);
+        }
+
         private static async Task DownloadSteam3Async(List<DepotDownloadInfo> depots)
         {
             Ansi.Progress(Ansi.ProgressState.Indeterminate);
@@ -965,9 +1028,14 @@ namespace DepotDownloader
                 }
             }
 
+            // Sized after the de-duplication above, which removes files from the lists
+            var progress = Config.PrintProgress
+                ? new ProgressReporter(depotsToDownload.Aggregate(0UL, (sum, d) => sum + GetDownloadSize(d)))
+                : null;
+
             foreach (var depotFileData in depotsToDownload)
             {
-                await DownloadSteam3AsyncDepotFiles(cts, downloadCounter, depotFileData, allFileNamesAllDepots);
+                await DownloadSteam3AsyncDepotFiles(cts, downloadCounter, depotFileData, allFileNamesAllDepots, progress);
             }
 
             Ansi.Progress(Ansi.ProgressState.Hidden);
@@ -1186,12 +1254,14 @@ namespace DepotDownloader
         }
 
         private static async Task DownloadSteam3AsyncDepotFiles(CancellationTokenSource cts,
-            GlobalDownloadCounter downloadCounter, DepotFilesData depotFilesData, HashSet<string> allFileNamesAllDepots)
+            GlobalDownloadCounter downloadCounter, DepotFilesData depotFilesData, HashSet<string> allFileNamesAllDepots,
+            ProgressReporter progress)
         {
             var depot = depotFilesData.depotDownloadInfo;
             var depotCounter = depotFilesData.depotCounter;
 
             Console.WriteLine("Downloading depot {0}", depot.DepotId);
+            progress?.StartDepot(depot.DepotId, GetDownloadSize(depotFilesData));
 
             var files = depotFilesData.filteredFiles.Where(f => !f.Flags.HasFlag(EDepotFileFlag.Directory)).ToArray();
             var networkChunkQueue = new ConcurrentQueue<(FileStreamData fileStreamData, DepotManifest.FileData fileData, DepotManifest.ChunkData chunk)>();
@@ -1205,16 +1275,18 @@ namespace DepotDownloader
             await Parallel.ForEachAsync(files, parallelOptions, async (file, cancellationToken) =>
             {
                 await Task.Yield();
-                DownloadSteam3AsyncDepotFile(cts, downloadCounter, depotFilesData, file, networkChunkQueue);
+                DownloadSteam3AsyncDepotFile(cts, downloadCounter, depotFilesData, file, networkChunkQueue, progress);
             });
 
             await Parallel.ForEachAsync(networkChunkQueue, parallelOptions, async (q, cancellationToken) =>
             {
                 await DownloadSteam3AsyncDepotFileChunk(
                     cts, downloadCounter, depotFilesData,
-                    q.fileData, q.fileStreamData, q.chunk
+                    q.fileData, q.fileStreamData, q.chunk, progress
                 );
             });
+
+            progress?.FinishDepot();
 
             // Check for deleted files if updating the depot.
             if (depotFilesData.previousManifest != null)
@@ -1256,7 +1328,8 @@ namespace DepotDownloader
             GlobalDownloadCounter downloadCounter,
             DepotFilesData depotFilesData,
             DepotManifest.FileData file,
-            ConcurrentQueue<(FileStreamData, DepotManifest.FileData, DepotManifest.ChunkData)> networkChunkQueue)
+            ConcurrentQueue<(FileStreamData, DepotManifest.FileData, DepotManifest.ChunkData)> networkChunkQueue,
+            ProgressReporter progress)
         {
             cts.Token.ThrowIfCancellationRequested();
 
@@ -1418,6 +1491,8 @@ namespace DepotDownloader
                         downloadCounter.completeDownloadSize -= file.TotalSize;
                     }
 
+                    progress?.Add(file.TotalSize);
+
                     return;
                 }
 
@@ -1431,6 +1506,8 @@ namespace DepotDownloader
                 {
                     downloadCounter.completeDownloadSize -= sizeOnDisk;
                 }
+
+                progress?.Add(sizeOnDisk);
             }
 
             var fileIsExecutable = file.Flags.HasFlag(EDepotFileFlag.Executable);
@@ -1462,7 +1539,8 @@ namespace DepotDownloader
             DepotFilesData depotFilesData,
             DepotManifest.FileData file,
             FileStreamData fileStreamData,
-            DepotManifest.ChunkData chunk)
+            DepotManifest.ChunkData chunk,
+            ProgressReporter progress)
         {
             cts.Token.ThrowIfCancellationRequested();
 
@@ -1602,6 +1680,8 @@ namespace DepotDownloader
 
                 Ansi.Progress(downloadCounter.totalBytesUncompressed, downloadCounter.completeDownloadSize);
             }
+
+            progress?.Add((ulong)written);
 
             if (remainingChunks == 0)
             {

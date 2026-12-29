@@ -37,5 +37,8 @@ namespace DepotDownloader
 
         public bool UseQrCode { get; set; }
         public bool SkipAppConfirmation { get; set; }
+
+        // Print machine-readable "[progress]" lines while downloading.
+        public bool PrintProgress { get; set; }
     }
 }
