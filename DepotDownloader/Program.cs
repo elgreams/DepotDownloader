@@ -97,6 +97,7 @@ namespace DepotDownloader
 
             ContentDownloader.Config.DownloadManifestOnly = HasParameter(args, "-manifest-only");
             ContentDownloader.Config.PrintProgress = HasParameter(args, "-progress");
+            ContentDownloader.Config.VerifyDownload = HasParameter(args, "-verify-download");
 
             var cellId = GetParameter(args, "-cellid", -1);
             if (cellId == -1)
@@ -561,6 +562,7 @@ namespace DepotDownloader
             Console.WriteLine("                             prefix file path with `regex:` if you want to match with regex. each file path should be on their own line.");
             Console.WriteLine();
             Console.WriteLine("  -validate                - include checksum verification of files already downloaded");
+            Console.WriteLine("  -verify-download         - after downloading, compare every file on disk to the SHA-1 in Steam's manifest and fail if any differ");
             Console.WriteLine("  -manifest-only           - downloads a human readable manifest for any depots that would be downloaded.");
             Console.WriteLine("  -cellid <#>              - the overridden CellID of the content server to download from.");
             Console.WriteLine("  -max-downloads <#>       - maximum number of chunks to download concurrently. (default: 8).");
@@ -569,6 +571,7 @@ namespace DepotDownloader
             Console.WriteLine();
             Console.WriteLine("  -progress                - print machine-readable download progress a few times a second, as");
             Console.WriteLine("                             [progress] <depot> <depot bytes done>/<depot bytes total> <all bytes done>/<all bytes total>");
+            Console.WriteLine("                             and, with -verify-download, [verify] <bytes done>/<bytes total>");
             Console.WriteLine("  -debug                   - enable verbose debug logging.");
             Console.WriteLine("  -V or --version          - print version and runtime.");
         }

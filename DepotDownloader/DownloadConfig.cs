@@ -40,5 +40,8 @@ namespace DepotDownloader
 
         // Print machine-readable "[progress]" lines while downloading.
         public bool PrintProgress { get; set; }
+
+        // Hash every finished file and compare it to the manifest.
+        public bool VerifyDownload { get; set; }
     }
 }

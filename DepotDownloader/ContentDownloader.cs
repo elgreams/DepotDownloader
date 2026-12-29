@@ -10,6 +10,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using SteamKit2;
@@ -931,7 +932,7 @@ namespace DepotDownloader
         // pairs run from 0 to their total.
         private class ProgressReporter(ulong jobTotal)
         {
-            private static readonly TimeSpan MinInterval = TimeSpan.FromMilliseconds(250);
+            public static readonly TimeSpan MinInterval = TimeSpan.FromMilliseconds(250);
 
             private readonly Lock sync = new();
             private readonly Stopwatch sinceLastPrint = new();
@@ -1042,6 +1043,112 @@ namespace DepotDownloader
 
             Console.WriteLine("Total downloaded: {0} bytes ({1} bytes uncompressed) from {2} depots",
                 downloadCounter.totalBytesCompressed, downloadCounter.totalBytesUncompressed, depots.Count);
+
+            if (Config.VerifyDownload && depotsToDownload.Count > 0)
+            {
+                await VerifyDownloadedFiles(depotsToDownload);
+            }
+        }
+
+        // Chunks are checked as they arrive, but nothing checks what ended up on
+        // disk. This reads every file back and compares it to the manifest.
+        private static async Task VerifyDownloadedFiles(List<DepotFilesData> depots)
+        {
+            Console.WriteLine("Verifying downloaded files against Steam's checksums...");
+
+            var total = depots.Aggregate(0UL, (sum, d) => sum + GetDownloadSize(d));
+            var done = 0UL;
+            var fileCount = 0;
+            var failedCount = 0;
+            var sinceLastPrint = new Stopwatch();
+            var buffer = new byte[1024 * 1024];
+
+            void PrintProgress()
+            {
+                if (Config.PrintProgress)
+                {
+                    Console.WriteLine($"[verify] {done}/{total}");
+                }
+
+                sinceLastPrint.Restart();
+            }
+
+            PrintProgress();
+
+            foreach (var depotFilesData in depots)
+            {
+                var depot = depotFilesData.depotDownloadInfo;
+                var depotFailed = false;
+
+                foreach (var file in depotFilesData.filteredFiles.Where(f => !f.Flags.HasFlag(EDepotFileFlag.Directory)))
+                {
+                    var path = Path.Combine(depot.InstallDir, file.FileName);
+                    var doneAfterFile = done + file.TotalSize;
+                    string problem = null;
+
+                    try
+                    {
+                        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
+
+                        if ((ulong)fs.Length != file.TotalSize)
+                        {
+                            problem = $"size is {fs.Length} bytes, expected {file.TotalSize}";
+                        }
+                        // Steam lists an all-zero hash for empty files
+                        else if (file.TotalSize > 0)
+                        {
+                            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+                            int read;
+
+                            while ((read = await fs.ReadAsync(buffer)) > 0)
+                            {
+                                sha.AppendData(buffer, 0, read);
+                                done += (ulong)read;
+
+                                if (sinceLastPrint.Elapsed >= ProgressReporter.MinInterval)
+                                {
+                                    PrintProgress();
+                                }
+                            }
+
+                            if (!sha.GetHashAndReset().AsSpan().SequenceEqual(file.FileHash))
+                            {
+                                problem = "contents do not match";
+                            }
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        problem = ex.Message;
+                    }
+
+                    done = doneAfterFile;
+                    fileCount++;
+
+                    if (problem != null)
+                    {
+                        failedCount++;
+                        depotFailed = true;
+                        Console.WriteLine("Verification failed for {0}: {1}", path, problem);
+                    }
+                }
+
+                if (depotFailed)
+                {
+                    // Not a finished install, so the next run checks these files again
+                    DepotConfigStore.Instance.InstalledManifestIDs[depot.DepotId] = INVALID_MANIFEST_ID;
+                    DepotConfigStore.Save();
+                }
+            }
+
+            PrintProgress();
+
+            if (failedCount > 0)
+            {
+                throw new ContentDownloaderException($"Verification failed for {failedCount} of {fileCount} files.");
+            }
+
+            Console.WriteLine("Verified {0} files, all match Steam's checksums.", fileCount);
         }
 
         private static async Task<DepotFilesData> ProcessDepotManifestAndFiles(CancellationTokenSource cts, DepotDownloadInfo depot, GlobalDownloadCounter downloadCounter)
