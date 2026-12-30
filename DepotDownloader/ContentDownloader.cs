@@ -1200,6 +1200,7 @@ namespace DepotDownloader
 
                     ulong manifestRequestCode = 0;
                     var manifestRequestCodeExpiration = DateTime.MinValue;
+                    var failedAttempts = 0;
 
                     do
                     {
@@ -1295,6 +1296,11 @@ namespace DepotDownloader
                         {
                             cdnPool.ReturnBrokenConnection(connection);
                             Console.WriteLine("Encountered error downloading manifest for depot {0} {1}: {2}", depot.DepotId, depot.ManifestId, e.Message);
+                        }
+
+                        if (newManifest == null)
+                        {
+                            await WaitBeforeRetry(++failedAttempts, cts.Token);
                         }
                     } while (newManifest == null);
 
@@ -1640,6 +1646,20 @@ namespace DepotDownloader
             }
         }
 
+        /// <summary>
+        /// Waits longer after each failed attempt (1s, 1.3s, 1.69s... up to 2 minutes), so a
+        /// struggling or rate limiting server isn't hit with constant requests.
+        /// </summary>
+        private static Task WaitBeforeRetry(int failedAttempts, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var delay = TimeSpan.FromSeconds(Math.Min(Math.Pow(1.3, failedAttempts - 1), 120));
+            Console.WriteLine("Retrying in {0:F1} seconds", delay.TotalSeconds);
+
+            return Task.Delay(delay, cancellationToken);
+        }
+
         private static async Task DownloadSteam3AsyncDepotFileChunk(
             CancellationTokenSource cts,
             GlobalDownloadCounter downloadCounter,
@@ -1657,6 +1677,7 @@ namespace DepotDownloader
             var chunkID = Convert.ToHexString(chunk.ChunkID).ToLowerInvariant();
 
             var written = 0;
+            var failedAttempts = 0;
             var chunkBuffer = ArrayPool<byte>.Shared.Rent((int)chunk.UncompressedLength);
 
             try
@@ -1730,6 +1751,8 @@ namespace DepotDownloader
                         cdnPool.ReturnBrokenConnection(connection);
                         Console.WriteLine("Encountered unexpected error downloading chunk {0}: {1}", chunkID, e.Message);
                     }
+
+                    await WaitBeforeRetry(++failedAttempts, cts.Token);
                 } while (written == 0);
 
                 if (written == 0)
