@@ -770,6 +770,14 @@ namespace DepotDownloader
                     throw new ContentDownloaderException(string.Format("Depot {0} not listed for app {1}", string.Join(", ", remainingDepotIds), appId));
                 }
 
+                // Separate folders can't overwrite each other, so the order given only
+                // matters with -dir. Without it, list depots the way Steam installs them
+                // for programs that combine the folders afterwards.
+                if (hasSpecificDepots && string.IsNullOrWhiteSpace(Config.InstallDirectory))
+                {
+                    depotManifestIds = depotManifestIds.OrderBy(x => depotIdsFound.IndexOf(x.depotId)).ToList();
+                }
+
                 if (!hasSpecificDepots && depots != null && depots["hasdepotsindlc"].AsBoolean())
                 {
                     dlcDepots = await FindDepotsInDlcApps(appId, depots, depotIdsFound, os, arch, language, lv);
