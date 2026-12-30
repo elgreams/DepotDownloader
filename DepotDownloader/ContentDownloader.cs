@@ -903,6 +903,7 @@ namespace DepotDownloader
             public DepotManifest previousManifest;
             public List<DepotManifest.FileData> filteredFiles;
             public HashSet<string> allFileNames;
+            public HashSet<string> failedLinks = [];
         }
 
         private class FileStreamData
@@ -982,10 +983,15 @@ namespace DepotDownloader
             }
         }
 
+        private static bool IsRegularFile(DepotManifest.FileData file)
+        {
+            return !file.Flags.HasFlag(EDepotFileFlag.Directory) && !SymbolicLinks.IsLink(file);
+        }
+
         private static ulong GetDownloadSize(DepotFilesData depot)
         {
             return depot.filteredFiles
-                .Where(f => !f.Flags.HasFlag(EDepotFileFlag.Directory))
+                .Where(IsRegularFile)
                 .Aggregate(0UL, (sum, f) => sum + f.TotalSize);
         }
 
@@ -1039,6 +1045,9 @@ namespace DepotDownloader
                 await DownloadSteam3AsyncDepotFiles(cts, downloadCounter, depotFileData, allFileNamesAllDepots, progress);
             }
 
+            // After all depots, so no file is ever written through a link
+            CreateSymbolicLinks(depotsToDownload);
+
             Ansi.Progress(Ansi.ProgressState.Hidden);
 
             Console.WriteLine("Total downloaded: {0} bytes ({1} bytes uncompressed) from {2} depots",
@@ -1047,6 +1056,152 @@ namespace DepotDownloader
             if (Config.VerifyDownload && depotsToDownload.Count > 0)
             {
                 await VerifyDownloadedFiles(depotsToDownload);
+            }
+        }
+
+        // Links that can't be created are left as empty files with one warning, because
+        // Windows refuses them without administrator rights or Developer Mode.
+        private static void CreateSymbolicLinks(List<DepotFilesData> depots)
+        {
+            var links = depots
+                .SelectMany(d => d.filteredFiles.Where(SymbolicLinks.IsLink).Select(f => (
+                    depot: d,
+                    name: f.FileName,
+                    path: Path.Combine(d.depotDownloadInfo.InstallDir, f.FileName),
+                    target: SymbolicLinks.GetTarget(f, d.depotDownloadInfo.DepotKey))))
+                .ToList();
+
+            if (links.Count == 0)
+            {
+                return;
+            }
+
+            var linkPaths = links.Select(l => l.path).ToHashSet();
+            var pending = new List<(DepotFilesData depot, string name, string path, string target)>();
+            var failedCount = 0;
+            string firstProblem = null;
+
+            void Fail((DepotFilesData depot, string name, string path, string target) link, string problem)
+            {
+                failedCount++;
+                firstProblem ??= $"{link.name}: {problem}";
+                link.depot.failedLinks.Add(link.name);
+
+                if (!Path.Exists(link.path) && SymbolicLinks.ReadTarget(link.path) == null)
+                {
+                    File.Create(link.path).Dispose();
+                }
+            }
+
+            bool IsBelowAnotherLink(string path)
+            {
+                for (var parent = Path.GetDirectoryName(path); !string.IsNullOrEmpty(parent); parent = Path.GetDirectoryName(parent))
+                {
+                    if (linkPaths.Contains(parent))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            // Clear everything that is in the way first, so an empty file from an
+            // earlier run isn't mistaken for the target of another link
+            foreach (var link in links)
+            {
+                if (IsBelowAnotherLink(link.path))
+                {
+                    Fail(link, "it is inside another link");
+                    continue;
+                }
+
+                if (SymbolicLinks.ReadTarget(link.path) == link.target && SymbolicLinks.StaysInside(link.depot.depotDownloadInfo.InstallDir, link.path, link.target))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if (!SymbolicLinks.DeleteLink(link.path))
+                    {
+                        if (Directory.Exists(link.path))
+                        {
+                            if (Directory.EnumerateFiles(link.path, "*", SearchOption.AllDirectories).Any())
+                            {
+                                Fail(link, "a folder with files in it is in the way");
+                                continue;
+                            }
+
+                            Directory.Delete(link.path, true);
+                        }
+                        else
+                        {
+                            File.Delete(link.path);
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Fail(link, ex.Message);
+                    continue;
+                }
+
+                if (!SymbolicLinks.StaysInside(link.depot.depotDownloadInfo.InstallDir, link.path, link.target))
+                {
+                    Fail(link, $"it points outside the install folder ({link.target})");
+                    continue;
+                }
+
+                pending.Add(link);
+            }
+
+            // Without -dir every depot has its own folder, but they belong together, so
+            // the target can be in the folder of another depot
+            var installDirs = depots.Select(d => d.depotDownloadInfo.InstallDir).Distinct().ToList();
+
+            bool TargetMatches((DepotFilesData depot, string name, string path, string target) link, Func<string, bool> test)
+            {
+                var target = Path.GetRelativePath(link.depot.depotDownloadInfo.InstallDir, SymbolicLinks.ResolveTarget(link.path, link.target));
+                return installDirs.Any(dir => test(Path.Combine(dir, target)));
+            }
+
+            // Links can point to other links, so start with the ones whose target is
+            // there. What is left when nothing changes any more has no target at all.
+            while (pending.Count > 0)
+            {
+                var ready = pending.Where(l => TargetMatches(l, Path.Exists)).ToList();
+
+                if (ready.Count == 0)
+                {
+                    ready = pending;
+                }
+
+                pending = pending.Except(ready).ToList();
+
+                foreach (var link in ready)
+                {
+                    try
+                    {
+                        SymbolicLinks.Create(link.path, link.target, TargetMatches(link, Directory.Exists));
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        Fail(link, ex.Message);
+                    }
+                }
+            }
+
+            Console.WriteLine("Created {0} of {1} symbolic links", links.Count - failedCount, links.Count);
+
+            if (failedCount > 0)
+            {
+                Console.WriteLine("Warning: {0} symbolic links could not be created, so those files are empty or missing. First problem: {1}", failedCount, firstProblem);
+
+                if (OperatingSystem.IsWindows())
+                {
+                    Console.WriteLine("Windows only allows symbolic links with Developer Mode turned on or when run as administrator.");
+                }
             }
         }
 
@@ -1080,7 +1235,26 @@ namespace DepotDownloader
                 var depot = depotFilesData.depotDownloadInfo;
                 var depotFailed = false;
 
-                foreach (var file in depotFilesData.filteredFiles.Where(f => !f.Flags.HasFlag(EDepotFileFlag.Directory)))
+                foreach (var link in depotFilesData.filteredFiles.Where(SymbolicLinks.IsLink))
+                {
+                    // Already warned about
+                    if (depotFilesData.failedLinks.Contains(link.FileName))
+                    {
+                        continue;
+                    }
+
+                    var path = Path.Combine(depot.InstallDir, link.FileName);
+                    fileCount++;
+
+                    if (SymbolicLinks.ReadTarget(path) != SymbolicLinks.GetTarget(link, depot.DepotKey))
+                    {
+                        failedCount++;
+                        depotFailed = true;
+                        Console.WriteLine("Verification failed for {0}: the symbolic link is missing or wrong", path);
+                    }
+                }
+
+                foreach (var file in depotFilesData.filteredFiles.Where(IsRegularFile))
                 {
                     var path = Path.Combine(depot.InstallDir, file.FileName);
                     var doneAfterFile = done + file.TotalSize;
@@ -1330,10 +1504,35 @@ namespace DepotDownloader
             var filesAfterExclusions = newManifest.Files.AsParallel().Where(f => TestIsFileIncluded(f.FileName)).ToList();
             var allFileNames = new HashSet<string>(filesAfterExclusions.Count);
 
+            var checkedPaths = new HashSet<string>();
+
+            // Remove links that were created earlier where this version has a file or
+            // folder, or its files would be written through them. Links that lead out of
+            // the install folder are never ours, so those are kept.
+            void RemoveOldLinks(string relativePath)
+            {
+                if (string.IsNullOrEmpty(relativePath) || !checkedPaths.Add(relativePath))
+                {
+                    return;
+                }
+
+                RemoveOldLinks(Path.GetDirectoryName(relativePath));
+
+                var path = Path.Combine(depot.InstallDir, relativePath);
+                var target = SymbolicLinks.ReadTarget(path);
+
+                if (target != null && SymbolicLinks.StaysInside(depot.InstallDir, path, target))
+                {
+                    SymbolicLinks.DeleteLink(path);
+                }
+            }
+
             // Pre-process
             filesAfterExclusions.ForEach(file =>
             {
                 allFileNames.Add(file.FileName);
+
+                RemoveOldLinks(SymbolicLinks.IsLink(file) ? Path.GetDirectoryName(file.FileName) : file.FileName);
 
                 var fileFinalPath = Path.Combine(depot.InstallDir, file.FileName);
                 var fileStagingPath = Path.Combine(stagingDir, file.FileName);
@@ -1349,8 +1548,11 @@ namespace DepotDownloader
                     Directory.CreateDirectory(Path.GetDirectoryName(fileFinalPath));
                     Directory.CreateDirectory(Path.GetDirectoryName(fileStagingPath));
 
-                    downloadCounter.completeDownloadSize += file.TotalSize;
-                    depotCounter.completeDownloadSize += file.TotalSize;
+                    if (IsRegularFile(file))
+                    {
+                        downloadCounter.completeDownloadSize += file.TotalSize;
+                        depotCounter.completeDownloadSize += file.TotalSize;
+                    }
                 }
             });
 
@@ -1376,7 +1578,7 @@ namespace DepotDownloader
             Console.WriteLine("Downloading depot {0}", depot.DepotId);
             progress?.StartDepot(depot.DepotId, GetDownloadSize(depotFilesData));
 
-            var files = depotFilesData.filteredFiles.Where(f => !f.Flags.HasFlag(EDepotFileFlag.Directory)).ToArray();
+            var files = depotFilesData.filteredFiles.Where(IsRegularFile).ToArray();
             var networkChunkQueue = new ConcurrentQueue<(FileStreamData fileStreamData, DepotManifest.FileData fileData, DepotManifest.ChunkData chunk)>();
 
             var parallelOptions = new ParallelOptions
@@ -1422,10 +1624,14 @@ namespace DepotDownloader
                 {
                     var fileFinalPath = Path.Combine(depot.InstallDir, existingFileName);
 
-                    if (!File.Exists(fileFinalPath))
-                        continue;
+                    if (!SymbolicLinks.DeleteLink(fileFinalPath))
+                    {
+                        if (!File.Exists(fileFinalPath))
+                            continue;
 
-                    File.Delete(fileFinalPath);
+                        File.Delete(fileFinalPath);
+                    }
+
                     Console.WriteLine("Deleted {0}", fileFinalPath);
                 }
             }
